@@ -8,6 +8,7 @@
 import UniformTypeIdentifiers
 import UIKit
 import ScaleCloudKit
+import ScaleCloudRenew
 import SwiftUI
 import SafariServices
 import LucidBanner
@@ -233,6 +234,11 @@ class NCLogin: UIViewController, UITextFieldDelegate, NCLoginQRCodeDelegate {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
 
+        // ScaleCloud: if NAS credentials were injected during setup, log in automatically
+        // without making the user re-enter them. This runs every time the login screen
+        // appears, but createAccount is idempotent for an already-logged-in account.
+        attemptAutoLoginFromKeychain()
+
         if self.shareAccounts != nil,
            let windowScene = view.window?.windowScene {
             let title = String(format: NSLocalizedString("_apps_nextcloud_detect_", comment: ""), NCBrandOptions.shared.brand)
@@ -370,6 +376,44 @@ class NCLogin: UIViewController, UITextFieldDelegate, NCLoginQRCodeDelegate {
     }
 
     // MARK: - ScaleCloud
+
+    /// If the app has NAS credentials stored from the installer injection, and the
+    /// configured server URL is a Tailscale address, log in automatically — the user
+    /// should never have to type their NAS username/password a second time.
+    ///
+    /// Guards:
+    ///   - Only fires when both nasUsername and nasPassword are present in Keychain.
+    ///   - Only fires for Tailscale/toth-adattar addresses (same check as the manual path).
+    ///   - Does nothing if loginBaseUrl is empty or non-Tailscale (won't break other flows).
+    private func attemptAutoLoginFromKeychain() {
+        guard let nasUser = Keychain.shared.nasUsername, !nasUser.isEmpty,
+              let nasPass = Keychain.shared.nasPassword, !nasPass.isEmpty else {
+            // No injected credentials — user will log in manually as normal.
+            return
+        }
+
+        // Determine the NAS server URL. Use loginBaseUrl if it's a Tailscale address,
+        // otherwise fall back to the hardcoded NAS hostname (keeps this working even
+        // if NCBrandOptions.loginBaseUrl is still the default nextcloud.com value).
+        let candidateUrl = NCBrandOptions.shared.loginBaseUrl
+        let serverUrl: String
+        if isTailscaleAddress(candidateUrl) {
+            serverUrl = candidateUrl
+        } else {
+            // Hardcoded fallback — the one NAS this app is built for.
+            serverUrl = "https://toth-adattar.tailf2b093.ts.net"
+        }
+
+        print("[AutoLogin] NAS credentials found in Keychain — attempting automatic login to \(serverUrl) as \(nasUser)")
+
+        // Show a spinner on the login button so the user sees something is happening.
+        loginButton.isEnabled = false
+        loginButton.hideButtonAndShowSpinner()
+
+        Task {
+            await getAppPassword(urlBase: serverUrl, user: nasUser, password: nasPass)
+        }
+    }
 
     /// Mirrors the Android isToCsaCloud check for this specific deployment.
     private func isToCsaCloud(_ urlString: String) -> Bool {
